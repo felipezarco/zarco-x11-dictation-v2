@@ -45,6 +45,7 @@ install_dependencies() {
         python3-pip \
         python3-venv \
         xdotool \
+        xclip \
         alsa-utils \
         ffmpeg \
         libnotify-bin \
@@ -74,14 +75,27 @@ create_transcribe_script() {
 
     cat > "$SCRIPT_DIR/dictation-transcribe.py" << 'PYEOF'
 #!/usr/bin/env python3
-import sys
+import os, sys
+
+# Limita threads ANTES de importar faster-whisper (CTranslate2/OpenMP leem isso na inicialização)
+cpu_threads = max(2, (os.cpu_count() or 4) // 2)
+os.environ.setdefault("OMP_NUM_THREADS", str(cpu_threads))
+os.environ.setdefault("MKL_NUM_THREADS", str(cpu_threads))
+os.environ.setdefault("OPENBLAS_NUM_THREADS", str(cpu_threads))
+
 from faster_whisper import WhisperModel
 
 audio_file = sys.argv[1] if len(sys.argv) > 1 else "/tmp/dictation_audio.wav"
 
-# "small" é um bom equilíbrio entre velocidade e precisão em PT
-# Troque por "tiny" se quiser mais velocidade, ou "medium" para mais precisão
-model = WhisperModel("small", device="cpu", compute_type="int8")
+# "base" é um bom equilíbrio entre velocidade e precisão em PT, com baixa pressão de memória
+# Troque por "small"/"medium" se tiver RAM/swap sobrando, ou "tiny" para mais velocidade
+model = WhisperModel(
+    "base",
+    device="cpu",
+    compute_type="int8",
+    cpu_threads=cpu_threads,
+    num_workers=1,
+)
 
 segments, info = model.transcribe(audio_file, beam_size=5, language="pt")
 
@@ -119,34 +133,53 @@ arecord -f cd -r 16000 -c 1 -t wav "\$AUDIO_FILE" -q &
 echo \$! > "\$PID_FILE"
 STARTEOF
 
-    # --- dictation-stop ---
+    # --- dictation-stop (usa daemon via socket; fallback para spawn standalone) ---
     cat > "$SCRIPT_DIR/dictation-stop" << STOPEOF
 #!/bin/bash
 AUDIO_FILE="$AUDIO_FILE"
 PID_FILE="$PID_FILE"
+SOCKET="/tmp/dictation-daemon.sock"
 VENV_DIR="$VENV_DIR"
-TRANSCRIBE_SCRIPT="$SCRIPT_DIR/dictation-transcribe.py"
+CLIENT="$SCRIPT_DIR/dictation-client.py"
+TRANSCRIBE_FALLBACK="$SCRIPT_DIR/dictation-transcribe.py"
+LOG_DIR="\$HOME/dictations"
+LOG_FILE="\$LOG_DIR/dictations.txt"
 
 if [ ! -f "\$PID_FILE" ]; then
     notify-send -i dialog-warning "Ditado" "Nenhuma gravação ativa." -t 1500
     exit 0
 fi
 
-# Para a gravação
 kill \$(cat "\$PID_FILE") 2>/dev/null
 rm -f "\$PID_FILE"
 sleep 0.3
 
 notify-send -i system-search "Ditado" "⏳ Transcrevendo..." -t 3000
 
-# Transcreve
-TEXT=\$("\$VENV_DIR/bin/python3" "\$TRANSCRIBE_SCRIPT" "\$AUDIO_FILE" 2>/dev/null)
+# Caminho rápido: daemon ativo → socket (sem cold-start)
+if [ -S "\$SOCKET" ]; then
+    TEXT=\$("\$VENV_DIR/bin/python3" "\$CLIENT" "\$AUDIO_FILE" 2>/dev/null)
+else
+    # Fallback (lento): spawn python + carrega modelo do zero
+    notify-send -i dialog-warning "Ditado" "⚠️ Daemon offline — modo lento" -t 2000
+    TEXT=\$(nice -n 19 ionice -c 3 "\$VENV_DIR/bin/python3" "\$TRANSCRIBE_FALLBACK" "\$AUDIO_FILE" 2>/dev/null)
+fi
 
 if [ -n "\$TEXT" ]; then
-    # Remove espaço inicial se houver
     TEXT=\$(echo "\$TEXT" | sed 's/^ *//')
-    # Digita o texto na janela ativa
-    xdotool type --clearmodifiers --delay 20 -- "\$TEXT"
+
+    # 1. Digita na janela ativa
+    xdotool type --clearmodifiers --delay 5 -- "\$TEXT"
+
+    # 2. Copia para o clipboard (se xclip disponível)
+    if command -v xclip >/dev/null 2>&1; then
+        printf '%s' "\$TEXT" | xclip -selection clipboard
+    fi
+
+    # 3. Anexa no log com timestamp (~/dictations/dictations.txt)
+    mkdir -p "\$LOG_DIR"
+    printf '[%s] %s\n' "\$(date '+%Y-%m-%d %H:%M:%S')" "\$TEXT" >> "\$LOG_FILE"
+
     notify-send -i emblem-default "Ditado" "✅ \$TEXT" -t 3000
 else
     notify-send -i dialog-error "Ditado" "❌ Nenhum texto detectado." -t 2000
@@ -172,6 +205,176 @@ TOGGLEEOF
     chmod +x "$SCRIPT_DIR/dictation-toggle"
 
     info "Scripts de controle criados em $SCRIPT_DIR."
+}
+
+# =============================================================================
+# 4b. DAEMON PERSISTENTE (mantém o modelo Whisper em memória entre transcrições)
+# =============================================================================
+create_daemon() {
+    info "Criando daemon persistente do Whisper..."
+
+    cat > "$SCRIPT_DIR/dictation-daemon.py" << 'PYEOF'
+#!/usr/bin/env python3
+"""Daemon: mantém o modelo Whisper em memória; escuta requisições via socket Unix.
+Cada request é só inferência (sem cold-start, sem realocar 600MB)."""
+import os, socket, sys, signal
+
+CPU_THREADS = 4
+os.environ.setdefault("OMP_NUM_THREADS", str(CPU_THREADS))
+os.environ.setdefault("MKL_NUM_THREADS", str(CPU_THREADS))
+os.environ.setdefault("OPENBLAS_NUM_THREADS", str(CPU_THREADS))
+
+from faster_whisper import WhisperModel
+
+SOCKET_PATH = "/tmp/dictation-daemon.sock"
+
+print("[daemon] Carregando modelo Whisper 'small'...", flush=True)
+model = WhisperModel("small", device="cpu", compute_type="int8",
+                    cpu_threads=CPU_THREADS, num_workers=1)
+print("[daemon] Modelo pronto. Aguardando requisições.", flush=True)
+
+try: os.unlink(SOCKET_PATH)
+except FileNotFoundError: pass
+
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(SOCKET_PATH)
+os.chmod(SOCKET_PATH, 0o600)
+server.listen(4)
+
+def shutdown(*_):
+    try: os.unlink(SOCKET_PATH)
+    except: pass
+    sys.exit(0)
+signal.signal(signal.SIGTERM, shutdown)
+signal.signal(signal.SIGINT, shutdown)
+
+while True:
+    try:
+        conn, _ = server.accept()
+        data = b""
+        while True:
+            chunk = conn.recv(4096)
+            if not chunk: break
+            data += chunk
+        audio_path = data.decode("utf-8").strip()
+        if not audio_path or not os.path.isfile(audio_path):
+            conn.sendall(b""); conn.close(); continue
+        # beam_size=1 (greedy): ~3x mais rápido, ~5x menos memória de beam buffer
+        # vad_filter=True: corta silêncios → processa apenas trechos com voz,
+        #                  reduzindo o pico de memória em áudios longos
+        # condition_on_previous_text=False: não passa contexto anterior entre chunks
+        segments, _ = model.transcribe(
+            audio_path,
+            language="pt",
+            beam_size=1,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 500},
+            condition_on_previous_text=False,
+        )
+        text = " ".join(seg.text.strip() for seg in segments)
+        conn.sendall(text.encode("utf-8"))
+        conn.close()
+    except Exception as e:
+        print(f"[daemon] Erro: {e}", file=sys.stderr, flush=True)
+PYEOF
+
+    cat > "$SCRIPT_DIR/dictation-client.py" << 'PYEOF'
+#!/usr/bin/env python3
+"""Cliente leve do daemon. Sem imports pesados — startup ~50ms."""
+import os, socket, sys
+
+SOCKET_PATH = "/tmp/dictation-daemon.sock"
+audio_path = sys.argv[1] if len(sys.argv) > 1 else "/tmp/dictation_audio.wav"
+
+if not os.path.exists(SOCKET_PATH):
+    sys.stderr.write("daemon não está rodando\n")
+    sys.exit(2)
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(60)
+sock.connect(SOCKET_PATH)
+sock.sendall(audio_path.encode("utf-8"))
+sock.shutdown(socket.SHUT_WR)
+
+buf = b""
+while True:
+    chunk = sock.recv(4096)
+    if not chunk: break
+    buf += chunk
+sys.stdout.write(buf.decode("utf-8"))
+PYEOF
+
+    chmod +x "$SCRIPT_DIR/dictation-daemon.py" "$SCRIPT_DIR/dictation-client.py"
+
+    # Serviço systemd do usuário (auto-start no login, prioridade mínima)
+    SYSTEMD_DIR="$HOME/.config/systemd/user"
+    mkdir -p "$SYSTEMD_DIR"
+    cat > "$SYSTEMD_DIR/dictation-daemon.service" << UNITEOF
+[Unit]
+Description=Dictation Whisper Daemon (modelo 'small' em memória)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=$VENV_DIR/bin/python3 $SCRIPT_DIR/dictation-daemon.py
+Restart=on-failure
+RestartSec=5
+# Prioridade mínima durante carga e inferência
+Nice=19
+IOSchedulingClass=idle
+IOWeight=10
+# Limite HARD via cgroup: máximo 4 cores. Vale para TODAS as threads OpenMP/MKL,
+# garantindo que o sistema fique fluido mesmo durante transcrições longas.
+CPUQuota=400%
+# Candidato preferencial ao OOM killer se o sistema ficar sem memória
+OOMScoreAdjust=500
+
+[Install]
+WantedBy=default.target
+UNITEOF
+
+    systemctl --user daemon-reload
+    systemctl --user enable dictation-daemon.service >/dev/null 2>&1
+    systemctl --user restart dictation-daemon.service
+    info "Daemon habilitado e em execução."
+}
+
+# =============================================================================
+# 4c. CPU GOVERNOR = performance (elimina freeze durante transcrição)
+# =============================================================================
+# Em 'powersave' (default do Ubuntu) o kernel demora ~0.5-2s para escalar a
+# frequência sob carga. Durante esse intervalo, TODA a CPU fica lenta (incluindo
+# Xorg/gnome-shell) → cursor congela. 'performance' mantém o clock alto sempre.
+set_cpu_governor() {
+    info "Configurando CPU governor para 'performance'..."
+
+    local CURRENT
+    CURRENT=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo "unknown")
+    if [ "$CURRENT" = "performance" ]; then
+        info "Governor já está em 'performance'."
+    fi
+
+    # Cria serviço systemd persistente
+    sudo tee /etc/systemd/system/cpu-governor-performance.service > /dev/null << 'UNITEOF'
+[Unit]
+Description=Set CPU governor to performance (evita freeze durante transcrição)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'for cpu in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$cpu"; done'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now cpu-governor-performance.service >/dev/null 2>&1
+
+    local NEW
+    NEW=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo "unknown")
+    info "Governor agora: $NEW (era: $CURRENT)"
 }
 
 # =============================================================================
@@ -203,15 +406,17 @@ register_shortcut() {
 # 6. PRÉ-AQUECIMENTO DO MODELO (baixa o modelo Whisper na primeira vez)
 # =============================================================================
 warmup_model() {
-    info "Baixando modelo Whisper 'small' (primeira vez ~244MB)..."
-    info "Isso pode demorar alguns minutos..."
+    info "Baixando modelos Whisper 'base' (fallback) e 'small' (daemon)..."
+    info "Isso pode demorar alguns minutos na primeira vez..."
     "$VENV_DIR/bin/python3" -c "
 from faster_whisper import WhisperModel
-print('Baixando modelo...')
+print('Baixando base (~74MB)...')
+WhisperModel('base', device='cpu', compute_type='int8')
+print('Baixando small (~244MB)...')
 WhisperModel('small', device='cpu', compute_type='int8')
-print('Modelo pronto!')
+print('Modelos prontos!')
 "
-    info "Modelo carregado e em cache."
+    info "Modelos carregados e em cache."
 }
 
 # =============================================================================
@@ -229,6 +434,8 @@ install_python_env
 create_transcribe_script
 create_control_scripts
 warmup_model
+create_daemon
+set_cpu_governor
 register_shortcut
 
 echo ""

@@ -52,7 +52,7 @@ cd zarco-x11-dictation
 chmod +x setup-dictation.sh && ./setup-dictation.sh
 ```
 
-The script installs dependencies, sets up the Python environment with [faster-whisper](https://github.com/SYSTRAN/faster-whisper), downloads the voice model (~244MB), and registers the **CTRL+Alt+X** shortcut in GNOME automatically.
+The script installs dependencies (`xdotool`, `xclip`, `alsa-utils`, `ffmpeg`, …), sets up the Python environment with [faster-whisper](https://github.com/SYSTRAN/faster-whisper), downloads the voice models (`base` ~74MB + `small` ~244MB), enables a persistent **systemd user daemon** that keeps the model in RAM (so transcription has no cold-start), and registers the **CTRL+Alt+X** shortcut in GNOME — all automatically.
 
 ## Usage
 
@@ -62,6 +62,10 @@ The script installs dependencies, sets up the Python environment with [faster-wh
 | Speak normally | — |
 | **CTRL+Alt+X** (2nd press) | Transcribes and types the text where your cursor is |
 
+Every transcription is also:
+- **Copied to the clipboard** (paste anywhere with Ctrl+V) — useful if the cursor loses focus before typing finishes
+- **Appended to `~/dictations/dictations.txt`** with a timestamp — full history, never lose a dictation
+
 Works in any text field: terminal, VS Code, browser, editor, etc.
 
 ## How it works
@@ -69,31 +73,45 @@ Works in any text field: terminal, VS Code, browser, editor, etc.
 - **[faster-whisper](https://github.com/SYSTRAN/faster-whisper)** — offline transcription using OpenAI's Whisper models
 - **arecord** — captures microphone audio via ALSA
 - **xdotool** — simulates typing in the active window (X11)
+- **xclip** — copies the transcription to the system clipboard
+- **Persistent daemon (systemd user service)** — the Whisper model (`small`) is loaded once at login and kept in RAM, so each Ctrl+Alt+X is pure inference (no 600MB cold-start, no model re-load from disk)
+- **cgroup throttling** — the daemon runs at `Nice=19`, `IOSchedulingClass=idle` and `CPUQuota=400%` (max 4 CPU cores), so transcription doesn't starve the rest of the system
+- **CPU governor = `performance`** — installed as a one-shot systemd service. On `powersave` (Ubuntu default) the kernel takes ~0.5–2s to scale up the clock when load spikes, and during that window *the whole machine* stutters (cursor freezes, keyboard lags). `performance` keeps the clock pinned at max, so inference starts at full speed and the UI stays smooth
 
 ## Customization
 
-To change the Whisper model, edit `~/.local/bin/dictation-transcribe.py`:
+To change the Whisper model used by the daemon, edit `~/.local/bin/dictation-daemon.py` (the line `WhisperModel("small", ...)` → `tiny | base | small (default) | medium | large-v3`) and restart it:
 
-```python
-model = WhisperModel("small", device="cpu", compute_type="int8")
-#                     ^^^^^
-#  tiny | base | small (default) | medium | large-v3
+```bash
+systemctl --user restart dictation-daemon
 ```
 
-To change the language, update `language="pt"` on the same line.
+The fallback `~/.local/bin/dictation-transcribe.py` (used only if the daemon is offline) uses `base` to keep memory pressure low.
+
+To change the language, update `language="pt"` in `dictation-daemon.py`.
+
+To raise/lower the CPU ceiling, edit `~/.config/systemd/user/dictation-daemon.service` (`CPUQuota=400%` = 4 cores) and run `systemctl --user daemon-reload && systemctl --user restart dictation-daemon`.
 
 To change the keyboard shortcut, go to **Settings → Keyboard → Keyboard Shortcuts → Custom Shortcuts**.
 
 ## Uninstall
 
 ```bash
+systemctl --user disable --now dictation-daemon.service
+sudo systemctl disable --now cpu-governor-performance.service
+sudo rm -f /etc/systemd/system/cpu-governor-performance.service
+rm -f ~/.config/systemd/user/dictation-daemon.service
 rm -f ~/.local/bin/dictation-start \
       ~/.local/bin/dictation-stop \
       ~/.local/bin/dictation-toggle \
-      ~/.local/bin/dictation-transcribe.py
+      ~/.local/bin/dictation-transcribe.py \
+      ~/.local/bin/dictation-daemon.py \
+      ~/.local/bin/dictation-client.py
 rm -rf ~/.dictation
 gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings "[]"
 ```
+
+> `~/dictations/` (the transcription log) is intentionally **not deleted** by the uninstall — remove it manually if desired.
 
 ---
 
